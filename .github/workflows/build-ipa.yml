@@ -1,0 +1,257 @@
+name: Build IPA
+
+# Unsigned IPA is always produced — sideload it with Esign / TrollStore / Sideloadly.
+# If Apple signing secrets are configured, a signed IPA is produced as well.
+
+on:
+  workflow_dispatch:
+    inputs:
+      export_method:
+        description: "Export method for the signed build (ignored when no secrets are set)"
+        type: choice
+        default: ad-hoc
+        options:
+          - ad-hoc
+          - development
+          - enterprise
+          - app-store
+  push:
+    branches: [main, 3106]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROJECT: ThreeOneOSSix.xcodeproj
+  SCHEME: "3106"
+  APP_NAME: "3106"
+  BUNDLE_ID: com.qingtang.3106
+
+jobs:
+  build:
+    name: Build
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      # Set these as repository secrets to also get a signed IPA.
+      CERT_P12: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+      PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+      P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+      PROFILE_NAME: ${{ secrets.PROVISIONING_PROFILE_SPECIFIER }}
+      TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      EXPORT_METHOD: ${{ inputs.export_method || 'ad-hoc' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # If the repo root is the folder itself (ROBO-IOS-SUPER-BUILD-main/),
+      # every step that touches the project needs: cd ROBO-IOS-SUPER-BUILD-main
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          sw_vers
+          xcodebuild -list -project "$PROJECT"
+
+      - name: Static checks (non-blocking)
+        continue-on-error: true
+        run: |
+          bash Tests/run_ffx_tests.sh
+          bash Tests/run_policy_tests.sh
+
+      # ---------------------------------------------------------------- build
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+
+          # Prefer the scheme, fall back to the target if the project
+          # ships no shared scheme.
+          SCHEMES=$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/{f=1;next} f')
+          if echo "$SCHEMES" | grep -qE "^[[:space:]]*${SCHEME}[[:space:]]*$"; then
+            SELECTOR="-scheme $SCHEME"
+          else
+            echo "::warning::scheme $SCHEME not listed, building with -target"
+            SELECTOR="-target $APP_NAME"
+          fi
+
+          xcodebuild $SELECTOR \
+            -project "$PROJECT" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/$APP_NAME.app"
+          if [[ ! -d "$APP" ]]; then
+            echo "::error::built app not found at $APP"
+            ls -R "$RUNNER_TEMP/DerivedData/Build/Products" || true
+            exit 1
+          fi
+
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
+          IPA="$RUNNER_TEMP/${APP_NAME}-${VERSION}-unsigned.ipa"
+
+          rm -rf "$RUNNER_TEMP/payload" && mkdir -p "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          ( cd "$RUNNER_TEMP/payload" && ditto -c -k --sequesterRsrc --keepParent Payload "$IPA" )
+
+          # sanity: the FF module must be inside the shipped binary
+          if ! strings "$APP/$APP_NAME" | grep -q "FFX"; then
+            echo "::warning::FFX symbols not found in the binary — module may not be linked"
+          fi
+
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$BUILD" >> "$GITHUB_ENV"
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          shasum -a 256 "$IPA" | tee "$IPA.sha256"
+
+      # ------------------------------------------------- optional signed build
+      - name: Import certificate and profile
+        if: env.CERT_P12 != '' && env.PROFILE_B64 != ''
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PW=$(uuidgen)
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          echo "$PROFILE_B64" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$RUNNER_TEMP/profile.mobileprovision" \
+             "$HOME/Library/MobileDevice/Provisioning Profiles/$(uuidgen).mobileprovision"
+
+      - name: Build + export signed IPA
+        id: sign
+        if: env.CERT_P12 != '' && env.PROFILE_B64 != ''
+        run: |
+          set -euo pipefail
+
+          SCHEMES=$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/{f=1;next} f')
+          if echo "$SCHEMES" | grep -qE "^[[:space:]]*${SCHEME}[[:space:]]*$"; then
+            SELECTOR="-scheme $SCHEME"
+          else
+            SELECTOR="-target $APP_NAME"
+          fi
+
+          xcodebuild $SELECTOR \
+            -project "$PROJECT" \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
+            archive
+
+          {
+            echo '<?xml version="1.0" encoding="UTF-8"?>'
+            echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+            echo '<plist version="1.0"><dict>'
+            echo "<key>method</key><string>${EXPORT_METHOD}</string>"
+            echo "<key>teamID</key><string>${TEAM_ID}</string>"
+            echo '<key>signingStyle</key><string>manual</string>'
+            echo '<key>stripSwiftSymbols</key><true/>'
+            echo '<key>compileBitcode</key><false/>'
+            echo '<key>provisioningProfiles</key><dict>'
+            echo "<key>${BUNDLE_ID}</key><string>${PROFILE_NAME}</string>"
+            echo '</dict></dict></plist>'
+          } > "$RUNNER_TEMP/ExportOptions.plist"
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export"
+
+          SIGNED=$(find "$RUNNER_TEMP/export" -name '*.ipa' | head -1)
+          if [[ -z "$SIGNED" ]]; then
+            echo "::error::export produced no IPA"
+            exit 1
+          fi
+
+          cp "$SIGNED" "$RUNNER_TEMP/${APP_NAME}-${VERSION}-signed.ipa"
+          shasum -a 256 "$RUNNER_TEMP/${APP_NAME}-${VERSION}-signed.ipa" | tee "$RUNNER_TEMP/signed.sha256"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------- artifacts
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-unsigned
+          path: |
+            ${{ runner.temp }}/${{ env.APP_NAME }}-*-unsigned.ipa
+            ${{ runner.temp }}/${{ env.APP_NAME }}-*-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload signed IPA
+        if: steps.sign.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-signed
+          path: |
+            ${{ runner.temp }}/${{ env.APP_NAME }}-*-signed.ipa
+            ${{ runner.temp }}/signed.sha256
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Summary
+        run: |
+          {
+            echo "### $APP_NAME $VERSION ($BUILD_NUMBER)"
+            echo ""
+            echo "- unsigned: \`$(basename "$IPA")\`"
+            if [[ -f "$RUNNER_TEMP/signed.sha256" ]]; then
+              echo "- signed: \`$APP_NAME-$VERSION-signed.ipa\` ($EXPORT_METHOD)"
+            fi
+            echo ""
+            echo "Install: download the IPA, open it with Esign / TrollStore / Sideloadly."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Push a tag like v3.2.10 to publish the IPAs on a GitHub Release.
+  release:
+    name: Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*"
+          merge-multiple: true
+          path: artifacts
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -la artifacts
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/*.ipa --clobber
+          else
+            gh release create "$TAG" artifacts/*.ipa --title "$TAG" --generate-notes
+          fi
