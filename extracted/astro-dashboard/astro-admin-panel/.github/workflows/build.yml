@@ -1,0 +1,32 @@
+name: ASTRO Admin Panel - Build and Test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm install --package-lock-only && npm ci
+      - name: Check server syntax
+        run: npm run check
+      - name: Package source
+        run: zip -qr ASTRO-ADMIN-PANEL-source.zip . -x 'node_modules/*' '.git/*' 'data/*'
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASTRO-ADMIN-PANEL
+          path: ASTRO-ADMIN-PANEL-source.zip
+          if-no-files-found: error
