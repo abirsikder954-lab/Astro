@@ -1,77 +1,78 @@
 
-name: ASTRO - App and Dashboard Build
+name: ASTRO - Full Build
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: astro-full-build
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   build:
+    name: Build ASTRO App and Dashboard
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout Source
         uses: actions/checkout@v4
 
-      - name: Setup Build Tools
+      - name: Prepare Clean Build
         run: |
           set -e
-          xcodebuild -version
-          python3 --version
-          brew install node
+          rm -rf build
+          mkdir -p build/app build/dashboard
 
-      - name: Extract ASTRO App ZIP
+      - name: Extract App ZIP
         run: |
-          set -e
-          mkdir -p build/app
           unzip -q astro-app.zip -d build/app
-          echo "App source extracted"
 
-      - name: Extract ASTRO Dashboard ZIP
+      - name: Extract Dashboard ZIP
         run: |
-          set -e
-          mkdir -p build/dashboard
           unzip -q astro-dashboard.zip -d build/dashboard
-          echo "Dashboard source extracted"
 
-      - name: Check App Source
+      - name: Check Clean App Source
         run: |
-          set -e
           if find build/app -type d \
             \( -name exploit -o -name kexploit \) | grep -q .; then
-            echo "Exploit-related source detected."
-            echo "Use a clean app source without exploit components."
+            echo "Exploit-related components must be excluded."
             exit 1
           fi
 
-      - name: Build ASTRO iOS App
+      - name: Build ASTRO IPA
         run: |
           set -e
+
           PROJECT=$(find build/app -name "*.xcodeproj" -print -quit)
           WORKSPACE=$(find build/app -name "*.xcworkspace" -print -quit)
 
           if [ -n "$WORKSPACE" ]; then
-            TARGET="$WORKSPACE"
-            TYPE="-workspace"
+            xcodebuild \
+              -workspace "$WORKSPACE" \
+              -scheme Astro \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build/derived \
+              CODE_SIGNING_ALLOWED=NO build
           elif [ -n "$PROJECT" ]; then
-            TARGET="$PROJECT"
-            TYPE="-project"
+            xcodebuild \
+              -project "$PROJECT" \
+              -scheme Astro \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build/derived \
+              CODE_SIGNING_ALLOWED=NO build
           else
-            echo "No Xcode project found"
+            echo "Xcode project not found"
             exit 1
           fi
-
-          xcodebuild $TYPE "$TARGET" \
-            -scheme Astro \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build/derived \
-            CODE_SIGNING_ALLOWED=NO \
-            build
 
           APP=$(find build/derived/Build/Products/Release-iphoneos \
             -maxdepth 1 -name "*.app" -print -quit)
@@ -87,13 +88,12 @@ jobs:
           set -e
           cd build/dashboard
 
+          test -f package.json
+
           if [ -f package-lock.json ]; then
             npm ci
-          elif [ -f package.json ]; then
-            npm install
           else
-            echo "Dashboard package.json not found"
-            exit 1
+            npm install
           fi
 
           npm run build
@@ -102,10 +102,19 @@ jobs:
         run: |
           set -e
           cd build/dashboard
-          zip -qr ../ASTRO-DASHBOARD.zip \
-            dist build package.json 2>/dev/null || true
 
-      - name: Upload Build Files
+          if [ -d dist ]; then
+            zip -qr ../ASTRO-DASHBOARD.zip dist
+          elif [ -d build ]; then
+            zip -qr ../ASTRO-DASHBOARD.zip build
+          elif [ -d out ]; then
+            zip -qr ../ASTRO-DASHBOARD.zip out
+          else
+            echo "Dashboard output folder not found"
+            exit 1
+          fi
+
+      - name: Upload Both Builds
         uses: actions/upload-artifact@v4
         with:
           name: ASTRO-FULL-BUILD
