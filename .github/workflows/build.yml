@@ -1,0 +1,116 @@
+
+name: ASTRO - App and Dashboard Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Build Tools
+        run: |
+          set -e
+          xcodebuild -version
+          python3 --version
+          brew install node
+
+      - name: Extract ASTRO App ZIP
+        run: |
+          set -e
+          mkdir -p build/app
+          unzip -q astro-app.zip -d build/app
+          echo "App source extracted"
+
+      - name: Extract ASTRO Dashboard ZIP
+        run: |
+          set -e
+          mkdir -p build/dashboard
+          unzip -q astro-dashboard.zip -d build/dashboard
+          echo "Dashboard source extracted"
+
+      - name: Check App Source
+        run: |
+          set -e
+          if find build/app -type d \
+            \( -name exploit -o -name kexploit \) | grep -q .; then
+            echo "Exploit-related source detected."
+            echo "Use a clean app source without exploit components."
+            exit 1
+          fi
+
+      - name: Build ASTRO iOS App
+        run: |
+          set -e
+          PROJECT=$(find build/app -name "*.xcodeproj" -print -quit)
+          WORKSPACE=$(find build/app -name "*.xcworkspace" -print -quit)
+
+          if [ -n "$WORKSPACE" ]; then
+            TARGET="$WORKSPACE"
+            TYPE="-workspace"
+          elif [ -n "$PROJECT" ]; then
+            TARGET="$PROJECT"
+            TYPE="-project"
+          else
+            echo "No Xcode project found"
+            exit 1
+          fi
+
+          xcodebuild $TYPE "$TARGET" \
+            -scheme Astro \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/derived \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+          APP=$(find build/derived/Build/Products/Release-iphoneos \
+            -maxdepth 1 -name "*.app" -print -quit)
+
+          test -n "$APP"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          cd build/ipa
+          zip -qr ../ASTRO.ipa Payload
+
+      - name: Build ASTRO Dashboard
+        run: |
+          set -e
+          cd build/dashboard
+
+          if [ -f package-lock.json ]; then
+            npm ci
+          elif [ -f package.json ]; then
+            npm install
+          else
+            echo "Dashboard package.json not found"
+            exit 1
+          fi
+
+          npm run build
+
+      - name: Package Dashboard
+        run: |
+          set -e
+          cd build/dashboard
+          zip -qr ../ASTRO-DASHBOARD.zip \
+            dist build package.json 2>/dev/null || true
+
+      - name: Upload Build Files
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASTRO-FULL-BUILD
+          path: |
+            build/ASTRO.ipa
+            build/ASTRO-DASHBOARD.zip
+          if-no-files-found: error
+          retention-days: 7
